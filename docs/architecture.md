@@ -1,0 +1,266 @@
+# Architecture — Ancora Portal
+
+**Products:** MR Psicoterapia · Agathos Books · O Grande Autor
+**Version:** 2.0 — 2026-12-04
+**Current phase:** 1 (core + MR Psicoterapia)
+
+---
+
+## 1. Core principle
+
+One shared core (identity + permissions + billing) serving three independent products.
+
+The core is the part you own and write. Products are modules that consume it. External tools (Cal.com, Stripe, storage) are coupled services — never owners of the customer.
+
+**The rule that settles most future decisions:** no module ever asks where a user came from. It only asks `hasAccess(userId, product, tier)`.
+
+---
+
+## 2. Language policy
+
+- Code, database, documentation, commits and filenames: **English**
+- UI strings, emails and consent texts: **Brazilian Portuguese**
+- Public route segments: **Portuguese** — the URL is content the user reads and shares
+
+The one deliberate inconsistency: `src/app/psicoterapia/` (route) sits in front of `src/modules/therapy/` (module). In the App Router the folder name _is_ the URL, so keeping English folders with Portuguese URLs would require rewrites in `next.config` — an indirection not worth the consistency. If proper PT/EN localisation ever lands, routes gain a locale prefix and this resolves itself.
+
+---
+
+## 3. Naming
+
+Brand names change; internal keys do not.
+
+| Layer            | Value                  | Changeable?         |
+| ---------------- | ---------------------- | ------------------- |
+| Brand name       | MR Psicoterapia        | Yes                 |
+| Public route     | `/psicoterapia`        | Yes (with redirect) |
+| `product_key`    | `therapy`              | **Never**           |
+| Module folder    | `src/modules/therapy/` | Never               |
+| `offerings` slug | `single-session`       | Never               |
+
+Product keys: `therapy`, `books`, `culinary`.
+
+Brand names and routes live in `src/config/products.ts`:
+
+```ts
+export const PRODUCTS = {
+  therapy: { name: "MR Psicoterapia", path: "/psicoterapia" },
+  books: { name: "Agathos Books", path: "/livros" },
+  culinary: { name: "O Grande Autor", path: "/mesa" },
+} as const
+```
+
+---
+
+## 4. Layers
+
+| Layer             | Responsibility                    | Lives in                   |
+| ----------------- | --------------------------------- | -------------------------- |
+| Identity          | Who the person is, login, consent | Supabase Auth + `profiles` |
+| Permissions       | What they may see or do           | `entitlements`             |
+| Commerce          | Charges, subscriptions, orders    | Stripe + `purchases`       |
+| Content           | Text, chapters, recipes, video    | `content_items` + Storage  |
+| Products          | Per-product rules                 | `src/modules/`             |
+| External services | Scheduling, email                 | Cal.com, Resend            |
+
+Dependencies always run downward. A product reads the core; the core never knows a specific product — to it, a product is a string.
+
+---
+
+## 5. Stack
+
+```
+Frontend/Backend  Next.js 15 (App Router) + TypeScript strict
+Styling           Tailwind + shadcn/ui
+Data + Auth       Supabase (Postgres, RLS, Storage) — eu-west-1
+Payments          Stripe — the practitioner's own account, EUR
+Scheduling        Cal.com via API + webhooks
+Email             Resend
+Hosting           Vercel
+Packages          npm
+Observability     Sentry
+```
+
+**Modular monolith.** One repository, one deployment, one database. Module boundaries live in the code, not in the deployment topology.
+
+**Why Supabase:** RLS is the deciding factor — access rules live in the database, so an application bug cannot leak paid content.
+
+---
+
+## 6. Environments
+
+| Environment  | Database           | Stripe                      |
+| ------------ | ------------------ | --------------------------- |
+| Local        | Supabase in Docker | Test mode + `stripe listen` |
+| Preview (PR) | `ancora` project   | Test mode                   |
+| Production   | `ancora` project   | Live mode                   |
+
+No staging in Phase 1: the Supabase free plan allows two projects per account in total, and one is already in use by another venture. Preview and production share a database until there are real customers. **Create staging before the first real customer** — at that point the Pro plan justifies itself.
+
+The Stripe account belongs to the practitioner, who is the merchant of record; we operate with his API keys.
+
+**The local environment must never point at the production database.**
+
+---
+
+## 7. Folder structure
+
+```
+src/
+  config/products.ts        brand names and routes
+  core/                     ← shared, knows nothing about products
+    auth/
+    consent/
+    entitlements/
+      index.ts              hasAccess, grantEntitlement, revokeEntitlement
+      rules.ts              cross-product rules (empty in Phase 1)
+    billing/
+      stripe.ts  checkout.ts  webhook.ts
+    content/
+    db/
+      types.ts              generated by the Supabase CLI
+      server.ts             service_role client (server only)
+      client.ts             anon client
+  modules/
+    therapy/
+      cal.ts  webhook.ts  appointments.ts  schedule.ts  components/
+    books/                  empty in Phase 1
+    culinary/               empty in Phase 1
+  components/ui/
+  lib/
+supabase/migrations/
+docs/
+e2e/
+```
+
+**Structural rule:** `core/` never imports from `modules/`. Modules never import from each other — if therapy needs to affect books, that happens through an entitlement.
+
+Enforced by an ESLint rule, not by discipline.
+
+**Sanity check:** delete `src/modules/` entirely and `src/core/` must still compile.
+
+---
+
+## 8. Routes
+
+```
+/                        portal
+/entrar  /cadastro       shared auth
+/conta                   profile, consent, payments, GDPR
+/minha-area              everything the user has access to
+
+/psicoterapia            MR Psicoterapia
+  /agendar               Cal.com embed
+  /consultas             client's appointment history
+  /recursos              patient content (v2)
+
+/livros                  Agathos Books (Phase 3)
+/mesa                    O Grande Autor (Phase 2)
+
+/api/webhooks/stripe
+/api/webhooks/cal
+/admin
+```
+
+Paths rather than subdomains: one session cookie, one deployment, SEO concentrated on one domain.
+
+---
+
+## 9. Entitlements — the heart of the system
+
+An entitlement is a fact: _this user has access to this product at this tier, from this origin, until this date._
+
+Tiers are ranked numerically (`free` 0 · `basic` 10 · `premium` 20 · `lifetime` 30), so `hasAccess(user, 'books', 'basic')` also passes for someone holding `premium`.
+
+**Origins (`source`):** `purchase`, `subscription`, `bundle`, `cross_product`, `gift`, `manual`.
+
+Unlocking Agathos for therapy patients becomes:
+
+```ts
+// core/entitlements/rules.ts
+export async function onAppointmentCompleted(userId: string) {
+  const total = await countCompletedAppointments(userId)
+  if (total >= 3) {
+    await grantEntitlement({
+      userId,
+      product: "books",
+      tier: "basic",
+      source: "cross_product",
+      sourceRef: "rule:three-sessions",
+      expiresAt: addMonths(new Date(), 12),
+    })
+  }
+}
+```
+
+One row in the database. No module touched. Every cross-product rule lives in that file — a single place to audit when something goes wrong.
+
+In Phase 1 the function exists and does nothing.
+
+---
+
+## 10. Content
+
+`content_items` is a single table shared by all three products. Every row carries `product`, `visibility` and `required_tier` from creation, even while everything is open. Gating something later becomes an `UPDATE`, not a migration.
+
+- Short text → `body` column (Markdown/MDX)
+- Ebook, audio, video → private Storage bucket, served through a **short-lived signed URL** generated only after an entitlement check
+- Never serve a paid file from a public URL
+
+---
+
+## 11. Key flows
+
+**Signup** — Supabase Auth signup → trigger creates `profiles` → consent screen → `/minha-area`
+
+**Purchase** — Stripe Checkout → `checkout.session.completed` webhook → write `purchases` → `grantEntitlement(source: 'purchase')` → email
+
+**Booking** — signed-in user at `/psicoterapia/agendar` (Cal.com embed, prefilled) → pays → `BOOKING_CREATED` webhook → write `appointments` linked to `user_id` → confirmation
+
+**Session completed** — status becomes `completed` → fires `onAppointmentCompleted`
+
+**Subscription cancelled** — `customer.subscription.deleted` → revoke the entitlement with that `source_ref`, and only that one. Other origins survive.
+
+**Idempotency:** every webhook records the external `event_id` with a `UNIQUE` constraint before processing. Stripe and Cal.com resend events; without this you get duplicated access or duplicated charges.
+
+---
+
+## 12. Security and compliance
+
+**RLS enabled on every table, no exceptions.** Clients read only their own rows. Entitlement writes go through `service_role` on the server.
+
+**GDPR:**
+
+1. **Health data is a special category (Art. 9).** `appointments` holds only when, status and payment reference. No session notes, complaints or history. Clinical records stay outside this system.
+2. **Granular consent.** `consents` is an append-only log, one row per purpose. Current state via the `current_consents` view.
+3. **Cross-product access ≠ cross-product marketing.** Unlocking content is service delivery. Emailing about another product requires a specific opt-in.
+4. **Data subject rights.** Export and deletion in `/conta`. Deletion anonymises the profile and preserves the payment record required for tax purposes.
+
+**Secrets:** `SUPABASE_SERVICE_ROLE_KEY`, Stripe keys and webhook secrets are server-only. Never in `NEXT_PUBLIC_*`.
+
+**Open tax question:** confirm with the practitioner's accountant whether psychotherapy in Ireland qualifies as a VAT-exempt medical service. If it does, `offerings` needs no tax fields in Phase 1. Resolve before slice 5.
+
+---
+
+## 13. Roadmap
+
+**Phase 1 — Core + MR Psicoterapia.** Auth, `profiles`, `consents`, `entitlements`, Stripe, Cal.com, `/conta`, minimal admin.
+_Delivers: the practitioner booking and getting paid — and the foundation the other two will reuse._
+
+**Phase 2 — O Grande Autor.** `content_items` in practice, reading gate, newsletter. Validates the content layer before anything depends on it for revenue.
+
+**Phase 3 — Agathos Books.** Catalogue, checkout, digital library. Decide physical vs digital vs print-on-demand before starting.
+
+**Phase 4 — Cross-product and community.** Switch on `rules.ts`, unified `/minha-area`.
+
+Phases 1 through 3 are already built with cross-product access modelled in the database. Phase 4 switches on what exists.
+
+---
+
+## 14. Open decisions
+
+- **Domain** — not registered yet. Use the `.vercel.app` subdomain until slice 9.
+- **Agathos: physical, digital or both?** Changes Phase 3 completely.
+- **Cal.com cloud or self-hosted?** Cloud first.
+- **Culinary revenue model:** one-off, subscription, or free funnel into the other two?
+- **Localisation:** `content_items` already carries `locale`. If PT/EN lands, it is cheap.
