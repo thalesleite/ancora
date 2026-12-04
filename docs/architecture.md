@@ -1,73 +1,105 @@
-# Architecture — Ancora Portal
+# Architecture — Âncora Portal
 
-**Products:** MR Psicoterapia · Agathos Books · O Grande Autor
-**Version:** 2.0 — 2026-12-04
+**Version:** 3.0 — 2026-12-04
 **Current phase:** 1 (core + MR Psicoterapia)
 
 ---
 
 ## 1. Core principle
 
-One shared core (identity + permissions + billing) serving three independent products.
+One shared core (identity + permissions + billing) serving several products.
 
-The core is the part you own and write. Products are modules that consume it. External tools (Cal.com, Stripe, storage) are coupled services — never owners of the customer.
+The core is the part you own and write. Products are access units that consume it. External tools (Cal.com, Stripe, storage) are coupled services — never owners of the customer.
 
-**The rule that settles most future decisions:** no module ever asks where a user came from. It only asks `hasAccess(userId, product, tier)`.
+**The rule that settles most future decisions:** no feature ever asks where a user came from. It only asks `hasAccess(userId, product, tier)`.
 
 ---
 
-## 2. Language policy
+## 2. Three axes, often confused
+
+| Axis | What it is | How many |
+|---|---|---|
+| **Module** | A unit of code, with product-specific logic | Few |
+| **Product** (`product_key`) | A unit of billing and access | Several |
+| **Navigation section** | A unit of wayfinding in the UI | Many |
+
+They do not map one to one. The site can have ten menu sections while the database has five products and the codebase has one module.
+
+**A product is the smallest thing that can be sold or unlocked on its own.** If it is never sold or unlocked separately, it is a content category, not a product.
+
+**A module exists only where there is product-specific logic.** Content-only products need none — they are served by `core/content`.
+
+---
+
+## 3. Products
+
+| `product_key` | Brand | How access is obtained |
+|---|---|---|
+| `therapy` | MR Psicoterapia | Granted manually by admin to actual patients |
+| `physical` | Saúde Física | Subscription (standalone or in the bundle) |
+| `intellectual` | Saúde Intelectual | Subscription (standalone or in the bundle) |
+| `spiritual` | Saúde Espiritual | Subscription (standalone or in the bundle) |
+| `books` | Agathos Books | Free portal content; sales happen on the external site |
+
+Saúde Física absorbed the project formerly called O Grande Autor.
+
+Brand names change; `product_key` values never do. Brand names and routes live in `src/config/products.ts`.
+
+---
+
+## 4. Offerings and bundles
+
+An **offering** is something with a price. What it unlocks lives in `offering_grants`, one row per product.
+
+- One grant row → a plain purchase
+- Several grant rows → a bundle
+
+This is what lets a single "Assinatura Âncora 360" checkout unlock all three health pillars while each pillar stays separately sellable. Selling a pillar on its own, gifting one, or running a three-month promotion are all rows in the database — never new code.
+
+`single-session` grants nothing: therapy access does not come from a purchase.
+
+---
+
+## 5. How someone becomes a patient
+
+Booking is gated. Only people the practitioner has accepted may reach `/psicoterapia/agendar`.
+
+```
+Admin marks someone as a patient
+  → grantEntitlement({ product: 'therapy', tier: 'basic', source: 'manual' })
+  → the booking page unlocks for that user
+```
+
+No separate "patients" table. Being a patient *is* holding a `therapy` entitlement. This is the entitlements model doing exactly what it was built for, and it means Phase 1 exercises the permission core for real rather than leaving it theoretical.
+
+---
+
+## 6. Layers
+
+| Layer | Responsibility | Lives in |
+|---|---|---|
+| Identity | Who the person is, login, consent | Supabase Auth + `profiles` |
+| Permissions | What they may see or do | `entitlements` |
+| Commerce | Prices, grants, orders | Stripe + `offerings` / `offering_grants` / `purchases` |
+| Content | Articles, chapters, video, audio | `content_items` + Storage |
+| Modules | Product-specific logic | `src/modules/` |
+| External services | Scheduling, email | Cal.com, Resend |
+
+Dependencies always run downward. A module reads the core; the core never knows a specific product — to it, a product is a string.
+
+---
+
+## 7. Language policy
 
 - Code, database, documentation, commits and filenames: **English**
 - UI strings, emails and consent texts: **Brazilian Portuguese**
 - Public route segments: **Portuguese** — the URL is content the user reads and shares
 
-The one deliberate inconsistency: `src/app/psicoterapia/` (route) sits in front of `src/modules/therapy/` (module). In the App Router the folder name _is_ the URL, so keeping English folders with Portuguese URLs would require rewrites in `next.config` — an indirection not worth the consistency. If proper PT/EN localisation ever lands, routes gain a locale prefix and this resolves itself.
+The one deliberate inconsistency: `src/app/psicoterapia/` (route) sits in front of `src/modules/therapy/` (module). In the App Router the folder name *is* the URL, so English folders with Portuguese URLs would need rewrites in `next.config` — an indirection not worth the consistency.
 
 ---
 
-## 3. Naming
-
-Brand names change; internal keys do not.
-
-| Layer            | Value                  | Changeable?         |
-| ---------------- | ---------------------- | ------------------- |
-| Brand name       | MR Psicoterapia        | Yes                 |
-| Public route     | `/psicoterapia`        | Yes (with redirect) |
-| `product_key`    | `therapy`              | **Never**           |
-| Module folder    | `src/modules/therapy/` | Never               |
-| `offerings` slug | `single-session`       | Never               |
-
-Product keys: `therapy`, `books`, `culinary`.
-
-Brand names and routes live in `src/config/products.ts`:
-
-```ts
-export const PRODUCTS = {
-  therapy: { name: "MR Psicoterapia", path: "/psicoterapia" },
-  books: { name: "Agathos Books", path: "/livros" },
-  culinary: { name: "O Grande Autor", path: "/mesa" },
-} as const
-```
-
----
-
-## 4. Layers
-
-| Layer             | Responsibility                    | Lives in                   |
-| ----------------- | --------------------------------- | -------------------------- |
-| Identity          | Who the person is, login, consent | Supabase Auth + `profiles` |
-| Permissions       | What they may see or do           | `entitlements`             |
-| Commerce          | Charges, subscriptions, orders    | Stripe + `purchases`       |
-| Content           | Text, chapters, recipes, video    | `content_items` + Storage  |
-| Products          | Per-product rules                 | `src/modules/`             |
-| External services | Scheduling, email                 | Cal.com, Resend            |
-
-Dependencies always run downward. A product reads the core; the core never knows a specific product — to it, a product is a string.
-
----
-
-## 5. Stack
+## 8. Stack
 
 ```
 Frontend/Backend  Next.js 15 (App Router) + TypeScript strict
@@ -77,7 +109,7 @@ Payments          Stripe — the practitioner's own account, EUR
 Scheduling        Cal.com via API + webhooks
 Email             Resend
 Hosting           Vercel
-Packages          npm
+Packages          npm, Node 22
 Observability     Sentry
 ```
 
@@ -87,23 +119,23 @@ Observability     Sentry
 
 ---
 
-## 6. Environments
+## 9. Environments
 
-| Environment  | Database           | Stripe                      |
-| ------------ | ------------------ | --------------------------- |
-| Local        | Supabase in Docker | Test mode + `stripe listen` |
-| Preview (PR) | `ancora` project   | Test mode                   |
-| Production   | `ancora` project   | Live mode                   |
+| Environment | Database | Stripe |
+|---|---|---|
+| Local | Supabase in Docker (stable stack, not experimental) | Test mode + `stripe listen` |
+| Preview (PR) | `ancora` project | Test mode |
+| Production | `ancora` project | Live mode |
 
-No staging in Phase 1: the Supabase free plan allows two projects per account in total, and one is already in use by another venture. Preview and production share a database until there are real customers. **Create staging before the first real customer** — at that point the Pro plan justifies itself.
+No staging in Phase 1: the Supabase free plan allows two projects per account in total, and one is already in use. **Create staging before the first real customer.**
 
-The Stripe account belongs to the practitioner, who is the merchant of record; we operate with his API keys.
+The Stripe account belongs to the practitioner, who is the merchant of record.
 
 **The local environment must never point at the production database.**
 
 ---
 
-## 7. Folder structure
+## 10. Folder structure
 
 ```
 src/
@@ -122,10 +154,9 @@ src/
       server.ts             service_role client (server only)
       client.ts             anon client
   modules/
-    therapy/
+    therapy/                the only module with real logic
       cal.ts  webhook.ts  appointments.ts  schedule.ts  components/
-    books/                  empty in Phase 1
-    culinary/               empty in Phase 1
+    books/                  reserved; empty in Phase 1
   components/ui/
   lib/
 supabase/migrations/
@@ -133,15 +164,15 @@ docs/
 e2e/
 ```
 
-**Structural rule:** `core/` never imports from `modules/`. Modules never import from each other — if therapy needs to affect books, that happens through an entitlement.
+The health pillars have no module: they are content, served by `core/content`.
 
-Enforced by an ESLint rule, not by discipline.
+**Structural rule:** `core/` never imports from `modules/`. Modules never import from each other. Enforced by ESLint, not by discipline.
 
 **Sanity check:** delete `src/modules/` entirely and `src/core/` must still compile.
 
 ---
 
-## 8. Routes
+## 11. Routes
 
 ```
 /                        portal
@@ -150,117 +181,117 @@ Enforced by an ESLint rule, not by discipline.
 /minha-area              everything the user has access to
 
 /psicoterapia            MR Psicoterapia
-  /agendar               Cal.com embed
-  /consultas             client's appointment history
-  /recursos              patient content (v2)
+  /agendar               Cal.com embed — gated on a therapy entitlement
+  /consultas             the client's own appointments
 
-/livros                  Agathos Books (Phase 3)
-/mesa                    O Grande Autor (Phase 2)
+/saude-fisica            physical
+/saude-intelectual       intellectual
+/saude-espiritual        spiritual
+/livros                  Agathos: free content, links out for purchase
 
 /api/webhooks/stripe
 /api/webhooks/cal
 /admin
+
+Later phases: /quem-somos, /newsletter, /podcast, /eventos, /contato
 ```
 
-Paths rather than subdomains: one session cookie, one deployment, SEO concentrated on one domain.
+Paths rather than subdomains: one session cookie, one deployment, SEO on one domain.
 
 ---
 
-## 9. Entitlements — the heart of the system
+## 12. Entitlements
 
-An entitlement is a fact: _this user has access to this product at this tier, from this origin, until this date._
+An entitlement is a fact: *this user has access to this product at this tier, from this origin, until this date.*
 
-Tiers are ranked numerically (`free` 0 · `basic` 10 · `premium` 20 · `lifetime` 30), so `hasAccess(user, 'books', 'basic')` also passes for someone holding `premium`.
+Tiers are ranked (`free` 0 · `basic` 10 · `premium` 20 · `lifetime` 30), so a `basic` check also passes for someone holding `premium`.
 
-**Origins (`source`):** `purchase`, `subscription`, `bundle`, `cross_product`, `gift`, `manual`.
+**Origins:** `purchase`, `subscription`, `bundle`, `cross_product`, `gift`, `manual`.
 
-Unlocking Agathos for therapy patients becomes:
+Cross-product rules live in `src/core/entitlements/rules.ts` — a single file to audit. Empty in Phase 1.
 
 ```ts
-// core/entitlements/rules.ts
 export async function onAppointmentCompleted(userId: string) {
   const total = await countCompletedAppointments(userId)
   if (total >= 3) {
     await grantEntitlement({
       userId,
-      product: "books",
-      tier: "basic",
-      source: "cross_product",
-      sourceRef: "rule:three-sessions",
+      product: 'spiritual',
+      tier: 'basic',
+      source: 'cross_product',
+      sourceRef: 'rule:three-sessions',
       expiresAt: addMonths(new Date(), 12),
     })
   }
 }
 ```
 
-One row in the database. No module touched. Every cross-product rule lives in that file — a single place to audit when something goes wrong.
-
-In Phase 1 the function exists and does nothing.
-
 ---
 
-## 10. Content
+## 13. Content
 
-`content_items` is a single table shared by all three products. Every row carries `product`, `visibility` and `required_tier` from creation, even while everything is open. Gating something later becomes an `UPDATE`, not a migration.
+`content_items` is one table shared by every product. Each row carries `product`, `visibility` and `required_tier` from creation, even while everything is open. Gating later is an `UPDATE`, not a migration.
 
-- Short text → `body` column (Markdown/MDX)
+- Short text → `body` (Markdown/MDX)
 - Ebook, audio, video → private Storage bucket, served through a **short-lived signed URL** generated only after an entitlement check
 - Never serve a paid file from a public URL
 
+Ordering within a product uses `position`. Any further taxonomy (level, theme, series) goes in `metadata` until it is well enough understood to deserve a column.
+
 ---
 
-## 11. Key flows
+## 14. Key flows
 
 **Signup** — Supabase Auth signup → trigger creates `profiles` → consent screen → `/minha-area`
 
-**Purchase** — Stripe Checkout → `checkout.session.completed` webhook → write `purchases` → `grantEntitlement(source: 'purchase')` → email
+**Purchase** — Stripe Checkout → `checkout.session.completed` → write `purchases` → read `offering_grants` → grant one entitlement per row (`source: 'purchase'` for a single grant, `'bundle'` for several)
 
-**Booking** — signed-in user at `/psicoterapia/agendar` (Cal.com embed, prefilled) → pays → `BOOKING_CREATED` webhook → write `appointments` linked to `user_id` → confirmation
+**Becoming a patient** — admin grants a `therapy` entitlement with `source: 'manual'`
 
-**Session completed** — status becomes `completed` → fires `onAppointmentCompleted`
+**Booking** — entitled user at `/psicoterapia/agendar` → Cal.com embed → `BOOKING_CREATED` webhook → write `appointments` linked to `user_id`
 
-**Subscription cancelled** — `customer.subscription.deleted` → revoke the entitlement with that `source_ref`, and only that one. Other origins survive.
+**Subscription cancelled** — `customer.subscription.deleted` → revoke only the entitlements carrying that `source_ref`. Gifts, manual grants and cross-product grants survive.
 
-**Idempotency:** every webhook records the external `event_id` with a `UNIQUE` constraint before processing. Stripe and Cal.com resend events; without this you get duplicated access or duplicated charges.
+**Idempotency:** every webhook records the external `event_id` with a `UNIQUE` constraint before processing.
 
 ---
 
-## 12. Security and compliance
+## 15. Security and compliance
 
 **RLS enabled on every table, no exceptions.** Clients read only their own rows. Entitlement writes go through `service_role` on the server.
 
 **GDPR:**
 
-1. **Health data is a special category (Art. 9).** `appointments` holds only when, status and payment reference. No session notes, complaints or history. Clinical records stay outside this system.
-2. **Granular consent.** `consents` is an append-only log, one row per purpose. Current state via the `current_consents` view.
-3. **Cross-product access ≠ cross-product marketing.** Unlocking content is service delivery. Emailing about another product requires a specific opt-in.
-4. **Data subject rights.** Export and deletion in `/conta`. Deletion anonymises the profile and preserves the payment record required for tax purposes.
+1. **Health data is a special category (Art. 9).** `appointments` holds only when, status and payment reference. No session notes, complaints or history.
+2. **Granular consent.** `consents` is an append-only log, one row per purpose.
+3. **Access ≠ marketing.** Unlocking content is service delivery. Emailing about another product requires a specific opt-in.
+4. **Data subject rights.** Export and deletion in `/conta`. Deletion anonymises the profile and preserves payment records required for tax.
 
-**Secrets:** `SUPABASE_SERVICE_ROLE_KEY`, Stripe keys and webhook secrets are server-only. Never in `NEXT_PUBLIC_*`.
+**Secrets:** service-role key, Stripe keys and webhook secrets are server-only. Never in `NEXT_PUBLIC_*`.
 
-**Open tax question:** confirm with the practitioner's accountant whether psychotherapy in Ireland qualifies as a VAT-exempt medical service. If it does, `offerings` needs no tax fields in Phase 1. Resolve before slice 5.
-
----
-
-## 13. Roadmap
-
-**Phase 1 — Core + MR Psicoterapia.** Auth, `profiles`, `consents`, `entitlements`, Stripe, Cal.com, `/conta`, minimal admin.
-_Delivers: the practitioner booking and getting paid — and the foundation the other two will reuse._
-
-**Phase 2 — O Grande Autor.** `content_items` in practice, reading gate, newsletter. Validates the content layer before anything depends on it for revenue.
-
-**Phase 3 — Agathos Books.** Catalogue, checkout, digital library. Decide physical vs digital vs print-on-demand before starting.
-
-**Phase 4 — Cross-product and community.** Switch on `rules.ts`, unified `/minha-area`.
-
-Phases 1 through 3 are already built with cross-product access modelled in the database. Phase 4 switches on what exists.
+**Open tax question:** confirm whether psychotherapy in Ireland is a VAT-exempt medical service. If it is, offerings need no tax fields in Phase 1. Resolve before slice 5.
 
 ---
 
-## 14. Open decisions
+## 16. Roadmap
 
-- **Domain** — not registered yet. Use the `.vercel.app` subdomain until slice 9.
-- **Agathos: physical, digital or both?** Changes Phase 3 completely.
-- **Cal.com cloud or self-hosted?** Cloud first.
-- **Culinary revenue model:** one-off, subscription, or free funnel into the other two?
-- **Localisation:** `content_items` already carries `locale`. If PT/EN lands, it is cheap.
+**Phase 1 — Core + MR Psicoterapia.** Auth, profiles, consent, entitlements, Stripe, Cal.com, `/conta`, admin that can grant a therapy entitlement.
+
+**Phase 2 — Health pillars.** `content_items` in practice, the subscription and its bundle, gated reading. Validates the content and commerce layers together.
+
+**Phase 3 — Agathos in the portal.** Book club, introductions, outbound links to the sales site. Light, because commerce stays external.
+
+**Phase 4 — Audience surfaces.** Newsletter, podcast, events, forum.
+
+**Phase 5 — Cross-product.** Switch on `rules.ts`, unified `/minha-area`.
+
+---
+
+## 17. Deliberately deferred
+
+Recorded so nobody rediscovers them as surprises.
+
+- **Psychological progress tracking** (the charted follow-up). Storing a patient's psychological evolution is systematic special-category processing: it would require a DPIA, retention and encryption rules, and access logging across the whole system. Out of scope until the portal is running and someone qualified in data protection has reviewed it.
+- **Multiple practitioners.** Single practitioner for now, so `appointments` has no `practitioner_id`. Cheap to add later: one nullable column plus a one-value backfill.
+- **Localisation.** `content_items` already carries `locale`.
+- **Domain.** Not registered. Use the `.vercel.app` subdomain until slice 9.
